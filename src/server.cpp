@@ -1,5 +1,4 @@
 #include "protocol.hpp"
-
 #include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
@@ -19,29 +18,31 @@
 
 namespace {
 
+//default values in case we forget the config file
 struct Config {
     uint16_t port = 8888;
     uint8_t maxPlayers = 6;
     uint8_t maxErrors = 6;
 };
 
+//player data
 struct Player {
     uint32_t id = 0;
     std::string nick;
 };
 
+//connection data 
 struct Connection {
     int fd = -1;
     std::vector<uint8_t> inBuf;
     std::vector<uint8_t> outBuf;
-    size_t outSent = 0;
+    size_t dataSent = 0;
     bool closed = false;
     uint32_t playerId = 0; // 0 = not logged in
 };
 
-int g_listener = -1;
 Config g_config;
-std::vector<Connection> g_connections;
+std::vector<Connection> clientConnections;
 std::unordered_map<uint32_t, Player> g_players;
 std::unordered_map<std::string, uint32_t> g_nicks;
 uint32_t g_nextPlayerId = 1;
@@ -98,11 +99,11 @@ bool loadConfig(const std::string& path, Config& config) {
     return true;
 }
 
-void acceptClients() {
+void acceptClients(int servFd) {
     while (true) {
         sockaddr_in clientAddr{};
         socklen_t addrLen = sizeof(clientAddr);
-        const int fd = accept(g_listener, reinterpret_cast<sockaddr*>(&clientAddr), &addrLen);
+        const int fd = accept(servFd, reinterpret_cast<sockaddr*>(&clientAddr), &addrLen);
         if (fd == -1) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 break;
@@ -116,16 +117,20 @@ void acceptClients() {
         setNonBlocking(fd);
         Connection conn;
         conn.fd = fd;
-        g_connections.push_back(std::move(conn));
+        clientConnections.push_back(std::move(conn));
     }
 }
 
 void flush(Connection& conn) {
-    while (conn.outSent < conn.outBuf.size()) {
-        const ssize_t sent = send(conn.fd, conn.outBuf.data() + conn.outSent,
-                                  conn.outBuf.size() - conn.outSent, MSG_NOSIGNAL);
+    while (conn.dataSent
+ < conn.outBuf.size()) {
+        const ssize_t sent = send(conn.fd, conn.outBuf.data() + conn.dataSent
+,
+                                  conn.outBuf.size() - conn.dataSent
+                            , MSG_NOSIGNAL);
         if (sent > 0) {
-            conn.outSent += static_cast<size_t>(sent);
+            conn.dataSent
+     += static_cast<size_t>(sent);
             continue;
         }
         if (sent == -1 && errno == EINTR) {
@@ -138,7 +143,7 @@ void flush(Connection& conn) {
         return;
     }
     conn.outBuf.clear();
-    conn.outSent = 0;
+    conn.dataSent = 0;
 }
 
 void sendFrame(Connection& conn, uint8_t type, const std::vector<uint8_t>& payload) {
@@ -236,12 +241,12 @@ void handleRead(Connection& conn) {
 
 void cleanupClosed() {
     size_t i = 0;
-    while (i < g_connections.size()) {
-        if (!g_connections[i].closed) {
+    while (i < clientConnections.size()) {
+        if (!clientConnections[i].closed) {
             ++i;
             continue;
         }
-        Connection& conn = g_connections[i];
+        Connection& conn = clientConnections[i];
         if (conn.playerId != 0) {
             const auto playerIt = g_players.find(conn.playerId);
             if (playerIt != g_players.end()) {
@@ -252,7 +257,7 @@ void cleanupClosed() {
         if (conn.fd != -1) {
             close(conn.fd);
         }
-        g_connections.erase(g_connections.begin() + static_cast<long>(i));
+        clientConnections.erase(clientConnections.begin() + static_cast<long>(i));
     }
 }
 
@@ -261,90 +266,104 @@ void cleanupClosed() {
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
 
+    //Reads the configuration file - returns 1 if couldn't read the file and uses defaults
     const std::string configPath = (argc > 1) ? argv[1] : "server.conf";
     if (!loadConfig(configPath, g_config)) {
         return 1;
     }
 
-    g_listener = socket(AF_INET, SOCK_STREAM, 0);
-    if (g_listener == -1) {
-        std::perror("socket");
-        return 1;
-    }
-    int reuse = 1;
-    if (setsockopt(g_listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == -1) {
-        std::perror("setsockopt");
-        close(g_listener);
+    //Server TCP socket
+    int servFd = socket(AF_INET, SOCK_STREAM, 0);
+    if (servFd == -1) {
+        std::perror("Could not create a socket");
         return 1;
     }
 
+    //Sets resuable port
+    int reuse = 1;
+    if (setsockopt(servFd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == -1) {
+        std::perror("setsockopt error");
+        close(servFd);
+        return 1;
+    }
+
+    //Server conn config
     sockaddr_in serverAddr{};
     serverAddr.sin_family = AF_INET;
     serverAddr.sin_addr.s_addr = htonl(INADDR_ANY);
     serverAddr.sin_port = htons(g_config.port);
 
-    if (bind(g_listener, reinterpret_cast<sockaddr*>(&serverAddr), sizeof(serverAddr)) == -1) {
-        std::perror("bind");
-        close(g_listener);
+    if (bind(servFd, reinterpret_cast<sockaddr*>(&serverAddr), sizeof(serverAddr)) == -1) {
+        std::perror("Could not bind the port");
+        close(servFd);
         return 1;
     }
-    if (listen(g_listener, SOMAXCONN) == -1) {
+    //Somaxconn = 4096
+    if (listen(servFd, SOMAXCONN) == -1) {
         std::perror("listen");
-        close(g_listener);
+        close(servFd);
         return 1;
     }
-    setNonBlocking(g_listener);
+    setNonBlocking(servFd);
     std::fprintf(stderr, "Server listening on port %u\n", g_config.port);
 
     // main server loop
     while (true) {
+        //Creates a vector of poll fds with every server + client connection
         std::vector<pollfd> pfds;
-        pfds.reserve(g_connections.size() + 1);
-        pfds.push_back({g_listener, POLLIN, 0});
-        for (const Connection& conn : g_connections) {
+        pfds.reserve(clientConnections.size() + 1);
+        pfds.push_back({servFd, POLLIN, 0}); //server connection
+
+        //each connection is set to POLLIN or POLLIN | POLLOUT if there is data to send
+        for (const Connection& conn : clientConnections) {
             short events = POLLIN;
-            if (conn.outSent < conn.outBuf.size()) {
+            if (conn.dataSent < conn.outBuf.size()) {
                 events |= POLLOUT;
             }
             pfds.push_back({conn.fd, events, 0});
         }
 
+
         const int ready = poll(pfds.data(), pfds.size(), -1);
         if (ready == -1) {
             if (errno == EINTR) {
-                continue;
+                continue; //Signal interruption ignore
             }
             std::perror("poll");
             break;
         }
 
-        const size_t polledConnections = g_connections.size();
+        const size_t polledConnections = clientConnections.size();
+        //Incomming data on server socket means incomming connection
         if (pfds[0].revents & POLLIN) {
-            acceptClients();
+            acceptClients(servFd);
         }
+
+
         for (size_t i = 0; i < polledConnections; ++i) {
             const short revents = pfds[i + 1].revents;
             if (revents == 0) {
                 continue;
             }
             if (revents & (POLLERR | POLLNVAL)) {
-                g_connections[i].closed = true;
+                clientConnections[i].closed = true;
                 continue;
             }
             if (revents & (POLLIN | POLLHUP)) {
-                handleRead(g_connections[i]);
+                handleRead(clientConnections[i]);
             }
-            if (!g_connections[i].closed && (revents & POLLOUT)) {
-                flush(g_connections[i]);
+            if (!clientConnections[i].closed && (revents & POLLOUT)) {
+                flush(clientConnections[i]);
             }
-            if (!g_connections[i].closed && (revents & POLLHUP) &&
-                g_connections[i].outSent == g_connections[i].outBuf.size()) {
-                g_connections[i].closed = true;
+            if (!clientConnections[i].closed && (revents & POLLHUP) &&
+                clientConnections[i].dataSent
+         == clientConnections[i].outBuf.size()) {
+                clientConnections[i].closed = true;
             }
         }
         cleanupClosed();
     }
 
-    close(g_listener);
+    close(servFd);
     return 0;
 }
