@@ -2,6 +2,27 @@
 
 namespace proto {
 
+namespace {
+
+void appendString(std::vector<uint8_t>& out, const std::string& value) {
+    out.push_back(static_cast<uint8_t>(value.size()));
+    out.insert(out.end(), value.begin(), value.end());
+}
+
+void appendRoomDetails(std::vector<uint8_t>& out, const RoomSummary& room) {
+    appendU32(out, room.id);
+    out.push_back(room.status);
+    out.push_back(room.players);
+    appendString(out, room.name);
+}
+
+void appendRoomPlayer(std::vector<uint8_t>& out, const RoomPlayer& player) {
+    appendU32(out, player.id);
+    appendString(out, player.nick);
+}
+
+} // namespace
+
 std::vector<uint8_t> encodeFrame(uint8_t type, const std::vector<uint8_t>& payload) {
     std::vector<uint8_t> frame;
     frame.reserve(HEADER_SIZE + payload.size());
@@ -56,6 +77,53 @@ std::vector<uint8_t> loginOkPayload(uint32_t playerId, uint8_t maxPlayers, uint8
     appendU32(payload, playerId);
     payload.push_back(maxPlayers);
     payload.push_back(maxErrors);
+    return payload;
+}
+
+std::vector<uint8_t> lobbySnapshotPayload(const std::vector<RoomSummary>& rooms) {
+    std::vector<uint8_t> payload;
+    appendU16(payload, static_cast<uint16_t>(rooms.size()));
+    for (const RoomSummary& room : rooms) {
+        appendRoomDetails(payload, room);
+    }
+    return payload;
+}
+
+std::vector<uint8_t> roomUpdatedPayload(const RoomSummary& room) {
+    std::vector<uint8_t> payload;
+    appendRoomDetails(payload, room);
+    return payload;
+}
+
+std::vector<uint8_t> roomRemovedPayload(uint32_t roomId) {
+    std::vector<uint8_t> payload;
+    appendU32(payload, roomId);
+    return payload;
+}
+
+std::vector<uint8_t> roomJoinedPayload(uint32_t roomId, uint32_t leaderId,
+                                       const std::vector<RoomPlayer>& players) {
+    std::vector<uint8_t> payload;
+    appendU32(payload, roomId);
+    appendU32(payload, leaderId);
+    payload.push_back(static_cast<uint8_t>(players.size()));
+    for (const RoomPlayer& player : players) {
+        appendRoomPlayer(payload, player);
+    }
+    return payload;
+}
+
+std::vector<uint8_t> playerJoinedPayload(const RoomPlayer& player) {
+    std::vector<uint8_t> payload;
+    appendRoomPlayer(payload, player);
+    return payload;
+}
+
+std::vector<uint8_t> playerLeftPayload(uint32_t playerId, uint32_t newLeaderId, uint8_t reason) {
+    std::vector<uint8_t> payload;
+    appendU32(payload, playerId);
+    appendU32(payload, newLeaderId);
+    payload.push_back(reason);
     return payload;
 }
 

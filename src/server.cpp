@@ -1,4 +1,5 @@
 #include "protocol.hpp"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
@@ -29,6 +30,16 @@ struct Config {
 struct Player {
     uint32_t id = 0;
     std::string nick;
+    uint32_t roomId = 0; // 0 = in lobby
+};
+
+//room data
+struct Room {
+    uint32_t id = 0;
+    std::string name;
+    uint8_t status = proto::ROOM_STATUS_WAITING;
+    uint32_t leaderId = 0;
+    std::vector<uint32_t> members; // join order; front() is the longest waiting
 };
 
 //connection data 
@@ -45,7 +56,9 @@ Config g_config;
 std::vector<Connection> clientConnections;
 std::unordered_map<uint32_t, Player> g_players;
 std::unordered_map<std::string, uint32_t> g_nicks;
+std::unordered_map<uint32_t, Room> g_rooms;
 uint32_t g_nextPlayerId = 1;
+uint32_t g_nextRoomId = 1;
 
 void setNonBlocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -156,6 +169,180 @@ void sendError(Connection& conn, uint8_t errorCode) {
     sendFrame(conn, proto::S2C_ERROR, {errorCode});
 }
 
+Connection* findConnectionByPlayerId(uint32_t playerId) {
+    for (Connection& conn : clientConnections) {
+        if (!conn.closed && conn.playerId == playerId) {
+            return &conn;
+        }
+    }
+    return nullptr;
+}
+
+proto::RoomSummary roomSummary(const Room& room) {
+    return proto::RoomSummary{room.id, room.status,
+                              static_cast<uint8_t>(room.members.size()), room.name};
+}
+
+std::vector<proto::RoomPlayer> roomPlayers(const Room& room) {
+    std::vector<proto::RoomPlayer> players;
+    players.reserve(room.members.size());
+    for (const uint32_t playerId : room.members) {
+        const auto it = g_players.find(playerId);
+        if (it != g_players.end()) {
+            players.push_back(proto::RoomPlayer{playerId, it->second.nick});
+        }
+    }
+    return players;
+}
+
+// Sends a frame to every logged-in player who is currently in the lobby.
+void broadcastToLobby(uint8_t type, const std::vector<uint8_t>& payload) {
+    for (Connection& conn : clientConnections) {
+        if (conn.closed || conn.playerId == 0) {
+            continue;
+        }
+        const auto it = g_players.find(conn.playerId);
+        if (it != g_players.end() && it->second.roomId == 0) {
+            sendFrame(conn, type, payload);
+        }
+    }
+}
+
+void broadcastRoomUpdated(const Room& room) {
+    broadcastToLobby(proto::S2C_ROOM_UPDATED, proto::roomUpdatedPayload(roomSummary(room)));
+}
+
+void sendLobbySnapshot(Connection& conn) {
+    std::vector<proto::RoomSummary> rooms;
+    rooms.reserve(g_rooms.size());
+    for (const auto& entry : g_rooms) {
+        rooms.push_back(roomSummary(entry.second));
+    }
+    std::sort(rooms.begin(), rooms.end(),
+              [](const proto::RoomSummary& a, const proto::RoomSummary& b) {
+                  return a.id < b.id;
+              });
+    sendFrame(conn, proto::S2C_LOBBY_SNAPSHOT, proto::lobbySnapshotPayload(rooms));
+}
+
+void handleCreateRoom(Connection& conn, const std::vector<uint8_t>& payload) {
+    if (payload.empty()) {
+        conn.closed = true;
+        return;
+    }
+    const size_t nameLen = payload[0];
+    if (nameLen == 0 || payload.size() != 1 + nameLen) {
+        conn.closed = true;
+        return;
+    }
+    auto playerIt = g_players.find(conn.playerId);
+    if (playerIt == g_players.end() || playerIt->second.roomId != 0) {
+        return;
+    }
+
+    Room room;
+    room.id = g_nextRoomId++;
+    room.name.assign(payload.begin() + 1, payload.end());
+    room.leaderId = conn.playerId;
+    room.members.push_back(conn.playerId);
+    g_rooms[room.id] = room;
+    playerIt->second.roomId = room.id;
+
+    sendFrame(conn, proto::S2C_ROOM_JOINED,
+              proto::roomJoinedPayload(room.id, room.leaderId, roomPlayers(room)));
+    broadcastRoomUpdated(room);
+}
+
+void handleJoinRoom(Connection& conn, const std::vector<uint8_t>& payload) {
+    if (payload.size() != 4) {
+        conn.closed = true;
+        return;
+    }
+    auto playerIt = g_players.find(conn.playerId);
+    if (playerIt == g_players.end() || playerIt->second.roomId != 0) {
+        return;
+    }
+
+    const uint32_t roomId = proto::readU32(payload.data());
+    const auto roomIt = g_rooms.find(roomId);
+    if (roomIt == g_rooms.end()) {
+        sendError(conn, proto::ERR_ROOM_NOT_FOUND);
+        return;
+    }
+    Room& room = roomIt->second;
+    if (room.status != proto::ROOM_STATUS_WAITING) {
+        sendError(conn, proto::ERR_GAME_ALREADY_STARTED);
+        return;
+    }
+    if (room.members.size() >= g_config.maxPlayers) {
+        sendError(conn, proto::ERR_ROOM_FULL);
+        return;
+    }
+
+    room.members.push_back(conn.playerId);
+    playerIt->second.roomId = room.id;
+
+    sendFrame(conn, proto::S2C_ROOM_JOINED,
+              proto::roomJoinedPayload(room.id, room.leaderId, roomPlayers(room)));
+    const std::vector<uint8_t> joined =
+        proto::playerJoinedPayload(proto::RoomPlayer{conn.playerId, playerIt->second.nick});
+    for (const uint32_t playerId : room.members) {
+        if (playerId == conn.playerId) {
+            continue;
+        }
+        Connection* other = findConnectionByPlayerId(playerId);
+        if (other != nullptr) {
+            sendFrame(*other, proto::S2C_PLAYER_JOINED, joined);
+        }
+    }
+    broadcastRoomUpdated(room);
+}
+
+// Removes the player from their room and broadcasts the consequences.
+// Returns true if the player was in a room.
+bool removePlayerFromRoom(uint32_t playerId, uint8_t reason) {
+    auto playerIt = g_players.find(playerId);
+    if (playerIt == g_players.end() || playerIt->second.roomId == 0) {
+        return false;
+    }
+    const uint32_t roomId = playerIt->second.roomId;
+    playerIt->second.roomId = 0;
+
+    const auto roomIt = g_rooms.find(roomId);
+    if (roomIt == g_rooms.end()) {
+        return false;
+    }
+    Room& room = roomIt->second;
+    room.members.erase(std::remove(room.members.begin(), room.members.end(), playerId),
+                       room.members.end());
+
+    if (room.members.empty()) {
+        g_rooms.erase(roomIt);
+        broadcastToLobby(proto::S2C_ROOM_REMOVED, proto::roomRemovedPayload(roomId));
+        return true;
+    }
+
+    if (room.leaderId == playerId) {
+        room.leaderId = room.members.front();
+    }
+    const std::vector<uint8_t> left = proto::playerLeftPayload(playerId, room.leaderId, reason);
+    for (const uint32_t memberId : room.members) {
+        Connection* other = findConnectionByPlayerId(memberId);
+        if (other != nullptr) {
+            sendFrame(*other, proto::S2C_PLAYER_LEFT, left);
+        }
+    }
+    broadcastRoomUpdated(room);
+    return true;
+}
+
+void handleLeaveRoom(Connection& conn) {
+    const bool left = removePlayerFromRoom(conn.playerId, proto::LEAVE_VOLUNTARY);
+    if (left) {
+        sendLobbySnapshot(conn);
+    }
+}
+
 void handleLogin(Connection& conn, const std::vector<uint8_t>& payload) {
     if (payload.empty()) {
         conn.closed = true;
@@ -178,6 +365,7 @@ void handleLogin(Connection& conn, const std::vector<uint8_t>& payload) {
     conn.playerId = id;
     sendFrame(conn, proto::S2C_LOGIN_OK,
               proto::loginOkPayload(id, g_config.maxPlayers, g_config.maxErrors));
+    sendLobbySnapshot(conn);
 }
 
 void handleFrame(Connection& conn, const proto::Frame& frame) {
@@ -195,7 +383,20 @@ void handleFrame(Connection& conn, const proto::Frame& frame) {
         conn.closed = true;
         return;
     }
-    // Other message types are added in subsequent features.
+    switch (frame.type) {
+    case proto::C2S_CREATE_ROOM:
+        handleCreateRoom(conn, frame.payload);
+        break;
+    case proto::C2S_JOIN_ROOM:
+        handleJoinRoom(conn, frame.payload);
+        break;
+    case proto::C2S_LEAVE_ROOM:
+        handleLeaveRoom(conn);
+        break;
+    default:
+        // Other message types are added in subsequent features.
+        break;
+    }
 }
 
 void processFrames(Connection& conn) {
@@ -248,6 +449,7 @@ void cleanupClosed() {
         }
         Connection& conn = clientConnections[i];
         if (conn.playerId != 0) {
+            removePlayerFromRoom(conn.playerId, proto::LEAVE_DISCONNECT);
             const auto playerIt = g_players.find(conn.playerId);
             if (playerIt != g_players.end()) {
                 g_nicks.erase(playerIt->second.nick);
