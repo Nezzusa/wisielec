@@ -1,5 +1,5 @@
-#include "protocol.hpp"
-#include <algorithm>
+#include "rooms.hpp"
+#include "server.hpp"
 #include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
@@ -17,48 +17,11 @@
 #include <unordered_map>
 #include <vector>
 
-namespace {
-
-//default values in case we forget the config file
-struct Config {
-    int port = 8888;
-    int maxPlayers = 6;
-    int maxErrors = 6;
-};
-
-//player data
-struct Player {
-    int id = 0;
-    std::string nick;
-    int roomId = 0; // 0 = in lobby
-};
-
-//room data
-struct Room {
-    int id = 0;
-    std::string name;
-    int status = proto::ROOM_STATUS_WAITING;
-    int leaderId = 0;
-    std::vector<int> members; // join order; front() is the longest waiting
-};
-
-//connection data 
-struct Connection {
-    int fd = -1;
-    std::vector<uint8_t> inBuf;
-    std::vector<uint8_t> outBuf;
-    size_t dataSent = 0;
-    bool closed = false;
-    int playerId = 0; // 0 = not logged in
-};
-
-Config g_config;
+Config config;
 std::vector<Connection> clientConnections;
-std::unordered_map<int, Player> g_players;
-std::unordered_map<std::string, int> g_nicks;
-std::unordered_map<int, Room> g_rooms;
-int g_nextPlayerId = 1;
-int g_nextRoomId = 1;
+std::unordered_map<int, Player> players;
+std::unordered_map<std::string, int> nicks;
+int nextPlayerId = 1;
 
 void setNonBlocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -178,171 +141,6 @@ Connection* findConnectionByPlayerId(int playerId) {
     return nullptr;
 }
 
-proto::RoomSummary roomSummary(const Room& room) {
-    return proto::RoomSummary{room.id, room.status,
-                              static_cast<int>(room.members.size()), room.name};
-}
-
-std::vector<proto::RoomPlayer> roomPlayers(const Room& room) {
-    std::vector<proto::RoomPlayer> players;
-    players.reserve(room.members.size());
-    for (const int playerId : room.members) {
-        const auto it = g_players.find(playerId);
-        if (it != g_players.end()) {
-            players.push_back(proto::RoomPlayer{playerId, it->second.nick});
-        }
-    }
-    return players;
-}
-
-// Sends a frame to every logged-in player who is currently in the lobby.
-void broadcastToLobby(int type, const std::vector<uint8_t>& payload) {
-    for (Connection& conn : clientConnections) {
-        if (conn.closed || conn.playerId == 0) {
-            continue;
-        }
-        const auto it = g_players.find(conn.playerId);
-        if (it != g_players.end() && it->second.roomId == 0) {
-            sendFrame(conn, type, payload);
-        }
-    }
-}
-
-void broadcastRoomUpdated(const Room& room) {
-    broadcastToLobby(proto::S2C_ROOM_UPDATED, proto::roomUpdatedPayload(roomSummary(room)));
-}
-
-void sendLobbySnapshot(Connection& conn) {
-    std::vector<proto::RoomSummary> rooms;
-    rooms.reserve(g_rooms.size());
-    for (const auto& entry : g_rooms) {
-        rooms.push_back(roomSummary(entry.second));
-    }
-    std::sort(rooms.begin(), rooms.end(),
-              [](const proto::RoomSummary& a, const proto::RoomSummary& b) {
-                  return a.id < b.id;
-              });
-    sendFrame(conn, proto::S2C_LOBBY_SNAPSHOT, proto::lobbySnapshotPayload(rooms));
-}
-
-void handleCreateRoom(Connection& conn, const std::vector<uint8_t>& payload) {
-    if (payload.empty()) {
-        conn.closed = true;
-        return;
-    }
-    const size_t nameLen = payload[0];
-    if (nameLen == 0 || payload.size() != 1 + nameLen) {
-        conn.closed = true;
-        return;
-    }
-    auto playerIt = g_players.find(conn.playerId);
-    if (playerIt == g_players.end() || playerIt->second.roomId != 0) {
-        return;
-    }
-
-    Room room;
-    room.id = g_nextRoomId++;
-    room.name.assign(payload.begin() + 1, payload.end());
-    room.leaderId = conn.playerId;
-    room.members.push_back(conn.playerId);
-    g_rooms[room.id] = room;
-    playerIt->second.roomId = room.id;
-
-    sendFrame(conn, proto::S2C_ROOM_JOINED,
-              proto::roomJoinedPayload(room.id, room.leaderId, roomPlayers(room)));
-    broadcastRoomUpdated(room);
-}
-
-void handleJoinRoom(Connection& conn, const std::vector<uint8_t>& payload) {
-    if (payload.size() != 4) {
-        conn.closed = true;
-        return;
-    }
-    auto playerIt = g_players.find(conn.playerId);
-    if (playerIt == g_players.end() || playerIt->second.roomId != 0) {
-        return;
-    }
-
-    const int roomId = proto::readU32(payload.data());
-    const auto roomIt = g_rooms.find(roomId);
-    if (roomIt == g_rooms.end()) {
-        sendError(conn, proto::ERR_ROOM_NOT_FOUND);
-        return;
-    }
-    Room& room = roomIt->second;
-    if (room.status != proto::ROOM_STATUS_WAITING) {
-        sendError(conn, proto::ERR_GAME_ALREADY_STARTED);
-        return;
-    }
-    if (static_cast<int>(room.members.size()) >= g_config.maxPlayers) {
-        sendError(conn, proto::ERR_ROOM_FULL);
-        return;
-    }
-
-    room.members.push_back(conn.playerId);
-    playerIt->second.roomId = room.id;
-
-    sendFrame(conn, proto::S2C_ROOM_JOINED,
-              proto::roomJoinedPayload(room.id, room.leaderId, roomPlayers(room)));
-    const std::vector<uint8_t> joined =
-        proto::playerJoinedPayload(proto::RoomPlayer{conn.playerId, playerIt->second.nick});
-    for (const int playerId : room.members) {
-        if (playerId == conn.playerId) {
-            continue;
-        }
-        Connection* other = findConnectionByPlayerId(playerId);
-        if (other != nullptr) {
-            sendFrame(*other, proto::S2C_PLAYER_JOINED, joined);
-        }
-    }
-    broadcastRoomUpdated(room);
-}
-
-// Removes the player from their room and broadcasts the consequences.
-// Returns true if the player was in a room.
-bool removePlayerFromRoom(int playerId, int reason) {
-    auto playerIt = g_players.find(playerId);
-    if (playerIt == g_players.end() || playerIt->second.roomId == 0) {
-        return false;
-    }
-    const int roomId = playerIt->second.roomId;
-    playerIt->second.roomId = 0;
-
-    const auto roomIt = g_rooms.find(roomId);
-    if (roomIt == g_rooms.end()) {
-        return false;
-    }
-    Room& room = roomIt->second;
-    room.members.erase(std::remove(room.members.begin(), room.members.end(), playerId),
-                       room.members.end());
-
-    if (room.members.empty()) {
-        g_rooms.erase(roomIt);
-        broadcastToLobby(proto::S2C_ROOM_REMOVED, proto::roomRemovedPayload(roomId));
-        return true;
-    }
-
-    if (room.leaderId == playerId) {
-        room.leaderId = room.members.front();
-    }
-    const std::vector<uint8_t> left = proto::playerLeftPayload(playerId, room.leaderId, reason);
-    for (const int memberId : room.members) {
-        Connection* other = findConnectionByPlayerId(memberId);
-        if (other != nullptr) {
-            sendFrame(*other, proto::S2C_PLAYER_LEFT, left);
-        }
-    }
-    broadcastRoomUpdated(room);
-    return true;
-}
-
-void handleLeaveRoom(Connection& conn) {
-    const bool left = removePlayerFromRoom(conn.playerId, proto::LEAVE_VOLUNTARY);
-    if (left) {
-        sendLobbySnapshot(conn);
-    }
-}
-
 void handleLogin(Connection& conn, const std::vector<uint8_t>& payload) {
     if (payload.empty()) {
         conn.closed = true;
@@ -354,17 +152,17 @@ void handleLogin(Connection& conn, const std::vector<uint8_t>& payload) {
         return;
     }
     std::string nick(payload.begin() + 1, payload.end());
-    if (g_nicks.find(nick) != g_nicks.end()) {
+    if (nicks.find(nick) != nicks.end()) {
         sendError(conn, proto::ERR_NICK_TAKEN);
         return;
     }
 
-    const int id = g_nextPlayerId++;
-    g_players[id] = Player{id, nick};
-    g_nicks[nick] = id;
+    const int id = nextPlayerId++;
+    players[id] = Player{id, nick};
+    nicks[nick] = id;
     conn.playerId = id;
     sendFrame(conn, proto::S2C_LOGIN_OK,
-              proto::loginOkPayload(id, g_config.maxPlayers, g_config.maxErrors));
+              proto::loginOkPayload(id, config.maxPlayers, config.maxErrors));
     sendLobbySnapshot(conn);
 }
 
@@ -450,10 +248,10 @@ void cleanupClosed() {
         Connection& conn = clientConnections[i];
         if (conn.playerId != 0) {
             removePlayerFromRoom(conn.playerId, proto::LEAVE_DISCONNECT);
-            const auto playerIt = g_players.find(conn.playerId);
-            if (playerIt != g_players.end()) {
-                g_nicks.erase(playerIt->second.nick);
-                g_players.erase(playerIt);
+            const auto playerIt = players.find(conn.playerId);
+            if (playerIt != players.end()) {
+                nicks.erase(playerIt->second.nick);
+                players.erase(playerIt);
             }
         }
         if (conn.fd != -1) {
@@ -463,14 +261,12 @@ void cleanupClosed() {
     }
 }
 
-} // namespace
-
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
 
     //Reads the configuration file - returns 1 if couldn't read the file and uses defaults
     const std::string configPath = (argc > 1) ? argv[1] : "server.conf";
-    if (!loadConfig(configPath, g_config)) {
+    if (!loadConfig(configPath, config)) {
         return 1;
     }
 
@@ -493,7 +289,7 @@ int main(int argc, char** argv) {
     sockaddr_in serverAddr{};
     serverAddr.sin_family = AF_INET;
     serverAddr.sin_addr.s_addr = htonl(INADDR_ANY);
-    serverAddr.sin_port = htons(static_cast<uint16_t>(g_config.port));
+    serverAddr.sin_port = htons(static_cast<uint16_t>(config.port));
 
     if (bind(servFd, reinterpret_cast<sockaddr*>(&serverAddr), sizeof(serverAddr)) == -1) {
         std::perror("Could not bind the port");
@@ -507,7 +303,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     setNonBlocking(servFd);
-    std::fprintf(stderr, "Server listening on port %d\n", g_config.port);
+    std::fprintf(stderr, "Server listening on port %d\n", config.port);
 
     // main server loop
     while (true) {
