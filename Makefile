@@ -2,7 +2,7 @@ CXX ?= g++
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -O2 -pedantic
 
 TARGET := wisielec-server
-SRC := src/server.cpp src/protocol.cpp
+SRC := src/server.cpp src/rooms.cpp src/protocol.cpp
 OBJ := $(SRC:.cpp=.o)
 
 all: $(TARGET)

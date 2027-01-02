@@ -1,11 +1,12 @@
-#include "protocol.hpp"
+#include "rooms.hpp"
+#include "server.hpp"
 #include <arpa/inet.h>
 #include <cerrno>
+#include <charconv>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <netinet/in.h>
@@ -14,38 +15,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
-namespace {
-
-//default values in case we forget the config file
-struct Config {
-    uint16_t port = 8888;
-    uint8_t maxPlayers = 6;
-    uint8_t maxErrors = 6;
-};
-
-//player data
-struct Player {
-    uint32_t id = 0;
-    std::string nick;
-};
-
-//connection data 
-struct Connection {
-    int fd = -1;
-    std::vector<uint8_t> inBuf;
-    std::vector<uint8_t> outBuf;
-    size_t dataSent = 0;
-    bool closed = false;
-    uint32_t playerId = 0; // 0 = not logged in
-};
-
-Config g_config;
+Config config;
 std::vector<Connection> clientConnections;
-std::unordered_map<uint32_t, Player> g_players;
-std::unordered_map<std::string, uint32_t> g_nicks;
-uint32_t g_nextPlayerId = 1;
+std::unordered_map<int, Player> players;
+std::unordered_map<std::string, int> nicks;
+int nextPlayerId = 1;
 
 void setNonBlocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -54,7 +31,10 @@ void setNonBlocking(int fd) {
     }
 }
 
-bool parseConfigLine(const std::string& line, Config& config) {
+//Parses a line from the config file
+//Converts the string to numbers
+//Assignes values to config struct
+bool parseConfigLine(const std::string& line, Config& configFile) {
     if (line.empty() || line[0] == '#') {
         return true;
     }
@@ -64,49 +44,54 @@ bool parseConfigLine(const std::string& line, Config& config) {
     }
     const std::string key = line.substr(0, eq);
     const std::string value = line.substr(eq + 1);
-    char* end = nullptr;
-    errno = 0;
-    const long parsed = std::strtol(value.c_str(), &end, 10);
-    if (errno != 0 || end == value.c_str() || *end != '\0') {
-        return false;
+
+    int parsedNumber = 0;
+    const char* begin = value.data();
+    const char* end = begin + value.size();
+    std::from_chars(begin, end, parsedNumber);
+    
+
+    //Config separator
+    if (key == "port") {
+        configFile.port = parsedNumber;
+    } else if (key == "max_players") {
+        configFile.maxPlayers = parsedNumber;
+    } else if (key == "max_errors") {
+        configFile.maxErrors = parsedNumber;
     }
-    if (key == "port" && parsed >= 1 && parsed <= 65535) {
-        config.port = static_cast<uint16_t>(parsed);
-    } else if (key == "max_players" && parsed >= 2 && parsed <= 255) {
-        config.maxPlayers = static_cast<uint8_t>(parsed);
-    } else if (key == "max_errors" && parsed >= 1 && parsed <= 255) {
-        config.maxErrors = static_cast<uint8_t>(parsed);
-    }
+
     return true;
 }
 
-bool loadConfig(const std::string& path, Config& config) {
+//Loads config file 
+bool loadConfig(const std::string& path, Config& configFile) {
     std::ifstream file(path);
     if (!file) {
-        std::fprintf(stderr, "Config '%s' not found, using defaults\n", path.c_str());
+        std::printf("Config not found, using defaults\n");
         return true;
     }
     std::string line;
+    
     while (std::getline(file, line)) {
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
-        if (!parseConfigLine(line, config)) {
-            std::fprintf(stderr, "Invalid config line: %s\n", line.c_str());
+        if (!parseConfigLine(line, configFile)) {
+            std::printf("Invalid config line:\n");
             return false;
         }
     }
     return true;
 }
 
+
+//Accepts a client and adds the connection to the list
 void acceptClients(int servFd) {
     while (true) {
-        sockaddr_in clientAddr{};
-        socklen_t addrLen = sizeof(clientAddr);
-        const int fd = accept(servFd, reinterpret_cast<sockaddr*>(&clientAddr), &addrLen);
+        const int fd = accept(servFd, nullptr, nullptr);
         if (fd == -1) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break;
+                break; //break when queue is empty
             }
             if (errno == EINTR) {
                 continue;
@@ -114,6 +99,7 @@ void acceptClients(int servFd) {
             std::perror("accept");
             break;
         }
+        //Set nonblicking socket as they stary blocking
         setNonBlocking(fd);
         Connection conn;
         conn.fd = fd;
@@ -122,15 +108,11 @@ void acceptClients(int servFd) {
 }
 
 void flush(Connection& conn) {
-    while (conn.dataSent
- < conn.outBuf.size()) {
-        const ssize_t sent = send(conn.fd, conn.outBuf.data() + conn.dataSent
-,
-                                  conn.outBuf.size() - conn.dataSent
-                            , MSG_NOSIGNAL);
+    while (conn.dataSent < conn.outBuf.size()) {
+        const ssize_t sent = send(conn.fd, conn.outBuf.data() + conn.dataSent,
+                                  conn.outBuf.size() - conn.dataSent, MSG_NOSIGNAL);
         if (sent > 0) {
-            conn.dataSent
-     += static_cast<size_t>(sent);
+            conn.dataSent += static_cast<size_t>(sent);
             continue;
         }
         if (sent == -1 && errno == EINTR) {
@@ -146,72 +128,96 @@ void flush(Connection& conn) {
     conn.dataSent = 0;
 }
 
-void sendFrame(Connection& conn, uint8_t type, const std::vector<uint8_t>& payload) {
-    const std::vector<uint8_t> bytes = proto::encodeFrame(type, payload);
-    conn.outBuf.insert(conn.outBuf.end(), bytes.begin(), bytes.end());
+void sendMessage(Connection& conn, const proto::Message& msg) {
+    conn.outBuf += proto::encodeMessage(msg);
+    conn.outBuf.push_back('\n');
     flush(conn);
 }
 
-void sendError(Connection& conn, uint8_t errorCode) {
-    sendFrame(conn, proto::S2C_ERROR, {errorCode});
+void sendError(Connection& conn, const std::string& errorCode) {
+    sendMessage(conn, proto::makeMessage(proto::S2C_ERROR, {errorCode}));
 }
 
-void handleLogin(Connection& conn, const std::vector<uint8_t>& payload) {
-    if (payload.empty()) {
+Connection* findConnectionByPlayerId(int playerId) {
+    for (Connection& conn : clientConnections) {
+        if (!conn.closed && conn.playerId == playerId) {
+            return &conn;
+        }
+    }
+    return nullptr;
+}
+
+void handleLogin(Connection& conn, const proto::Message& msg) {
+    if (msg.args.size() != 1 || !proto::isValidName(msg.args[0])) {
         conn.closed = true;
         return;
     }
-    const size_t nickLen = payload[0];
-    if (nickLen == 0 || payload.size() != 1 + nickLen) {
-        conn.closed = true;
-        return;
-    }
-    std::string nick(payload.begin() + 1, payload.end());
-    if (g_nicks.find(nick) != g_nicks.end()) {
+    const std::string& nick = msg.args[0];
+    if (nicks.find(nick) != nicks.end()) {
         sendError(conn, proto::ERR_NICK_TAKEN);
         return;
     }
 
-    const uint32_t id = g_nextPlayerId++;
-    g_players[id] = Player{id, nick};
-    g_nicks[nick] = id;
+    const int id = nextPlayerId++;
+    players[id] = Player{id, nick};
+    nicks[nick] = id;
     conn.playerId = id;
-    sendFrame(conn, proto::S2C_LOGIN_OK,
-              proto::loginOkPayload(id, g_config.maxPlayers, g_config.maxErrors));
+    sendMessage(conn, proto::makeMessage(
+                         proto::S2C_LOGIN_OK,
+                         {std::to_string(id), std::to_string(config.maxPlayers),
+                          std::to_string(config.maxErrors)}));
+    sendLobbySnapshot(conn);
 }
 
-void handleFrame(Connection& conn, const proto::Frame& frame) {
+void handleMessage(Connection& conn, const proto::Message& msg) {
     const bool loggedIn = conn.playerId != 0;
     if (!loggedIn) {
-        if (frame.type != proto::C2S_LOGIN) {
+        if (msg.code != proto::C2S_LOGIN) {
             conn.closed = true;
             return;
         }
-        handleLogin(conn, frame.payload);
+        handleLogin(conn, msg);
         return;
     }
-    if (frame.type == proto::C2S_LOGIN) {
+    if (msg.code == proto::C2S_LOGIN) {
         // Already logged in on this connection.
         conn.closed = true;
         return;
     }
-    // Other message types are added in subsequent features.
+    if (msg.code == proto::C2S_CREATE_ROOM) {
+        createRoom(conn, msg);
+    } else if (msg.code == proto::C2S_JOIN_ROOM) {
+        joinRoom(conn, msg);
+    } else if (msg.code == proto::C2S_LEAVE_ROOM) {
+        handleLeaveRoom(conn);
+    }
+    // Other message codes are added in subsequent features.
 }
 
-void processFrames(Connection& conn) {
+void processMessages(Connection& conn) {
     while (!conn.closed) {
-        proto::Frame frame;
-        size_t consumed = 0;
-        const proto::ParseResult result = proto::parseFrame(conn.inBuf, frame, consumed);
-        if (result == proto::ParseResult::Incomplete) {
+        const size_t newline = conn.inBuf.find('\n');
+        if (newline == std::string::npos) {
+            if (static_cast<int>(conn.inBuf.size()) > proto::MAX_LINE_LENGTH) {
+                conn.closed = true;
+            }
             break;
         }
-        if (result == proto::ParseResult::Malformed) {
+        if (static_cast<int>(newline) > proto::MAX_LINE_LENGTH) {
             conn.closed = true;
             break;
         }
-        conn.inBuf.erase(conn.inBuf.begin(), conn.inBuf.begin() + static_cast<long>(consumed));
-        handleFrame(conn, frame);
+        std::string line = conn.inBuf.substr(0, newline);
+        conn.inBuf.erase(0, newline + 1);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        proto::Message msg;
+        if (!proto::decodeMessage(line, msg)) {
+            conn.closed = true;
+            break;
+        }
+        handleMessage(conn, msg);
     }
 }
 
@@ -220,7 +226,11 @@ void handleRead(Connection& conn) {
     while (true) {
         const ssize_t received = recv(conn.fd, chunk, sizeof(chunk), 0);
         if (received > 0) {
-            conn.inBuf.insert(conn.inBuf.end(), chunk, chunk + received);
+            conn.inBuf.append(chunk, static_cast<size_t>(received));
+            processMessages(conn);
+            if (conn.closed) {
+                return;
+            }
             continue;
         }
         if (received == 0) {
@@ -236,7 +246,6 @@ void handleRead(Connection& conn) {
         conn.closed = true;
         return;
     }
-    processFrames(conn);
 }
 
 void cleanupClosed() {
@@ -248,10 +257,11 @@ void cleanupClosed() {
         }
         Connection& conn = clientConnections[i];
         if (conn.playerId != 0) {
-            const auto playerIt = g_players.find(conn.playerId);
-            if (playerIt != g_players.end()) {
-                g_nicks.erase(playerIt->second.nick);
-                g_players.erase(playerIt);
+            removePlayerFromRoom(conn.playerId, proto::LEAVE_DISCONNECT);
+            const auto playerIt = players.find(conn.playerId);
+            if (playerIt != players.end()) {
+                nicks.erase(playerIt->second.nick);
+                players.erase(playerIt);
             }
         }
         if (conn.fd != -1) {
@@ -261,14 +271,17 @@ void cleanupClosed() {
     }
 }
 
-} // namespace
-
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
-
+    std::string configPath;
     //Reads the configuration file - returns 1 if couldn't read the file and uses defaults
-    const std::string configPath = (argc > 1) ? argv[1] : "server.conf";
-    if (!loadConfig(configPath, g_config)) {
+    if(argc > 1){
+        configPath = argv[1];
+    }else{
+        configPath = "server.conf";
+    }
+
+    if (!loadConfig(configPath, config)) {
         return 1;
     }
 
@@ -291,7 +304,7 @@ int main(int argc, char** argv) {
     sockaddr_in serverAddr{};
     serverAddr.sin_family = AF_INET;
     serverAddr.sin_addr.s_addr = htonl(INADDR_ANY);
-    serverAddr.sin_port = htons(g_config.port);
+    serverAddr.sin_port = htons(static_cast<uint16_t>(config.port));
 
     if (bind(servFd, reinterpret_cast<sockaddr*>(&serverAddr), sizeof(serverAddr)) == -1) {
         std::perror("Could not bind the port");
@@ -305,13 +318,12 @@ int main(int argc, char** argv) {
         return 1;
     }
     setNonBlocking(servFd);
-    std::fprintf(stderr, "Server listening on port %u\n", g_config.port);
+    std::fprintf(stderr, "Server listening on port %d\n", config.port);
 
     // main server loop
     while (true) {
         //Creates a vector of poll fds with every server + client connection
         std::vector<pollfd> pfds;
-        pfds.reserve(clientConnections.size() + 1);
         pfds.push_back({servFd, POLLIN, 0}); //server connection
 
         //each connection is set to POLLIN or POLLIN | POLLOUT if there is data to send
@@ -323,8 +335,7 @@ int main(int argc, char** argv) {
             pfds.push_back({conn.fd, events, 0});
         }
 
-
-        const int ready = poll(pfds.data(), pfds.size(), -1);
+        int ready = poll(pfds.data(), pfds.size(), -1);
         if (ready == -1) {
             if (errno == EINTR) {
                 continue; //Signal interruption ignore
@@ -333,7 +344,7 @@ int main(int argc, char** argv) {
             break;
         }
 
-        const size_t polledConnections = clientConnections.size();
+        size_t polledConnections = clientConnections.size();
         //Incomming data on server socket means incomming connection
         if (pfds[0].revents & POLLIN) {
             acceptClients(servFd);
@@ -356,8 +367,7 @@ int main(int argc, char** argv) {
                 flush(clientConnections[i]);
             }
             if (!clientConnections[i].closed && (revents & POLLHUP) &&
-                clientConnections[i].dataSent
-         == clientConnections[i].outBuf.size()) {
+                clientConnections[i].dataSent == clientConnections[i].outBuf.size()) {
                 clientConnections[i].closed = true;
             }
         }
