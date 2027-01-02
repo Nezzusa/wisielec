@@ -1,85 +1,80 @@
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
-// Wire format widths come from "Communication Protocol.md". Application code
-// uses regular ints; fixed-width uint8_t is kept only for raw byte buffers and
-// the 1-byte values pushed straight into a payload.
+// Text protocol, see "Communication Protocol.md".
+// Every message is one '\n'-terminated line: CODE|arg1|arg2|...
 namespace proto {
 
-// Message types (see "Communication Protocol.md").
-constexpr int C2S_LOGIN = 0x01;
-constexpr int C2S_CREATE_ROOM = 0x02;
-constexpr int C2S_JOIN_ROOM = 0x03;
-constexpr int C2S_LEAVE_ROOM = 0x04;
+inline constexpr int MAX_LINE_LENGTH = 4096;
 
-constexpr int S2C_ERROR = 0x80;
-constexpr int S2C_LOGIN_OK = 0x81;
-constexpr int S2C_LOBBY_SNAPSHOT = 0x82;
-constexpr int S2C_ROOM_UPDATED = 0x83;
-constexpr int S2C_ROOM_REMOVED = 0x84;
-constexpr int S2C_ROOM_JOINED = 0x90;
-constexpr int S2C_PLAYER_JOINED = 0x91;
-constexpr int S2C_PLAYER_LEFT = 0x92;
+// Message codes.
+inline constexpr const char* C2S_LOGIN = "LOGIN";
+inline constexpr const char* C2S_CREATE_ROOM = "CREATE_ROOM";
+inline constexpr const char* C2S_JOIN_ROOM = "JOIN_ROOM";
+inline constexpr const char* C2S_LEAVE_ROOM = "LEAVE_ROOM";
+
+inline constexpr const char* S2C_ERROR = "ERROR";
+inline constexpr const char* S2C_LOGIN_OK = "LOGIN_OK";
+inline constexpr const char* S2C_LOBBY_SNAPSHOT = "LOBBY_SNAPSHOT";
+inline constexpr const char* S2C_ROOM_UPDATED = "ROOM_UPDATED";
+inline constexpr const char* S2C_ROOM_REMOVED = "ROOM_REMOVED";
+inline constexpr const char* S2C_ROOM_JOINED = "ROOM_JOINED";
+inline constexpr const char* S2C_PLAYER_JOINED = "PLAYER_JOINED";
+inline constexpr const char* S2C_PLAYER_LEFT = "PLAYER_LEFT";
 
 // Error codes.
-constexpr int ERR_NICK_TAKEN = 0x01;
-constexpr int ERR_ROOM_FULL = 0x02;
-constexpr int ERR_GAME_ALREADY_STARTED = 0x03;
-constexpr int ERR_ROOM_NOT_FOUND = 0x04;
+inline constexpr const char* ERR_NICK_TAKEN = "NICK_TAKEN";
+inline constexpr const char* ERR_ROOM_FULL = "ROOM_FULL";
+inline constexpr const char* ERR_GAME_ALREADY_STARTED = "GAME_ALREADY_STARTED";
+inline constexpr const char* ERR_ROOM_NOT_FOUND = "ROOM_NOT_FOUND";
 
 // Room statuses and leave reasons.
-constexpr int ROOM_STATUS_WAITING = 0;
-constexpr int ROOM_STATUS_IN_PROGRESS = 1;
-constexpr int LEAVE_VOLUNTARY = 0;
-constexpr int LEAVE_DISCONNECT = 1;
-constexpr int LEAVE_TIMEOUT = 2;
+inline constexpr const char* ROOM_STATUS_WAITING = "waiting";
+inline constexpr const char* ROOM_STATUS_IN_PROGRESS = "in_progress";
+inline constexpr const char* LEAVE_VOLUNTARY = "voluntary";
+inline constexpr const char* LEAVE_DISCONNECT = "disconnect";
+inline constexpr const char* LEAVE_TIMEOUT = "timeout";
 
-constexpr int HEADER_SIZE = 3;
-constexpr int MAX_PAYLOAD = 4096;
-
-enum class ParseResult { Incomplete, Ok, Malformed };
-
-struct Frame {
-    int type = 0;
-    std::vector<uint8_t> payload;
+struct Message {
+    std::string code;
+    std::vector<std::string> args;
 };
 
+//statistics about one room
 struct RoomSummary {
     int id = 0;
-    int status = ROOM_STATUS_WAITING;
+    std::string status;
     int players = 0;
     std::string name;
 };
 
+//player data inside the room
 struct RoomPlayer {
     int id = 0;
     std::string nick;
 };
 
-// Serializes a full frame: [type:1B][payload_len:2B BE][payload].
-std::vector<uint8_t> encodeFrame(int type, const std::vector<uint8_t>& payload);
+inline Message makeMessage(std::string code, std::vector<std::string> args = {}) {
+    return Message{std::move(code), std::move(args)};
+}
 
-// Parses one frame from the front of buf.
-// On Ok sets out/consumed; on Incomplete/Malformed leaves them untouched.
-ParseResult parseFrame(const std::vector<uint8_t>& buf, Frame& out, size_t& consumed);
+// Encodes a message into one line (without the trailing '\n').
+std::string encodeMessage(const Message& msg);
 
-void appendU16(std::vector<uint8_t>& out, int value);
-void appendU32(std::vector<uint8_t>& out, int value);
-int readU16(const uint8_t* data);
-int readU32(const uint8_t* data);
+// Decodes one line (without the trailing '\n'). Returns false if malformed.
+bool decodeMessage(const std::string& line, Message& out);
 
-std::vector<uint8_t> loginOkPayload(int playerId, int maxPlayers, int maxErrors);
+// Parses a non-negative decimal integer argument.
+bool parseInt(const std::string& text, int& out);
 
-std::vector<uint8_t> lobbySnapshotPayload(const std::vector<RoomSummary>& rooms);
-std::vector<uint8_t> roomUpdatedPayload(const RoomSummary& room);
-std::vector<uint8_t> roomRemovedPayload(int roomId);
-std::vector<uint8_t> roomJoinedPayload(int roomId, int leaderId,
-                                       const std::vector<RoomPlayer>& players);
-std::vector<uint8_t> playerJoinedPayload(const RoomPlayer& player);
-std::vector<uint8_t> playerLeftPayload(int playerId, int newLeaderId, int reason);
+// Nick and room names cannot contain protocol delimiters.
+bool isValidName(const std::string& value);
+
+// List fields: "id:nick;id:nick" and "id:status:players:name;...".
+std::string encodePlayerList(const std::vector<RoomPlayer>& players);
+std::string encodeRoomList(const std::vector<RoomSummary>& rooms);
 
 } // namespace proto

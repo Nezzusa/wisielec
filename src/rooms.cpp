@@ -1,67 +1,77 @@
 #include "rooms.hpp"
 #include <algorithm>
+#include <map>
 
 namespace {
 
-std::unordered_map<int, Room> rooms;
+//stores every created room in order
+std::map<int, Room> rooms;
 int nextRoomId = 1;
 
+//returns a client-side onformation about the current Room
 proto::RoomSummary roomSummary(const Room& room) {
-    return proto::RoomSummary{room.id, room.status,
-                              static_cast<int>(room.members.size()), room.name};
+    return proto::RoomSummary{room.id, room.status,static_cast<int>(room.members.size()), room.name};
 }
 
-std::vector<proto::RoomPlayer> roomPlayers(const Room& room) {
-    std::vector<proto::RoomPlayer> result;
-    result.reserve(room.members.size());
+
+//adds a nick for every player in the room
+std::vector<proto::RoomPlayer> roomPlayer(const Room& room) {
+    std::vector<proto::RoomPlayer> playerList;
     for (const int playerId : room.members) {
         const auto it = players.find(playerId);
         if (it != players.end()) {
-            result.push_back(proto::RoomPlayer{playerId, it->second.nick});
+            playerList.push_back(proto::RoomPlayer{playerId, it->second.nick});
         }
     }
-    return result;
+    return playerList;
 }
 
-// Sends a frame to every logged-in player who is currently in the lobby.
-void broadcastToLobby(int type, const std::vector<uint8_t>& payload) {
+//makes a message about updated room status to be sent to lobby
+proto::Message roomUpdatedMessage(const Room& room) {
+    return proto::makeMessage(proto::S2C_ROOM_UPDATED,
+                            {std::to_string(room.id), room.name, room.status,
+                            std::to_string(room.members.size())});
+}
+
+// Sends a message to every logged-in player who is currently in the lobby.
+void broadcastToLobby(const proto::Message& msg) {
     for (Connection& conn : clientConnections) {
         if (conn.closed || conn.playerId == 0) {
             continue;
         }
         const auto it = players.find(conn.playerId);
         if (it != players.end() && it->second.roomId == 0) {
-            sendFrame(conn, type, payload);
+            sendMessage(conn, msg);
         }
     }
 }
 
+//Here we will keep all the message broadcasts for rooms: \/
+
 void broadcastRoomUpdated(const Room& room) {
-    broadcastToLobby(proto::S2C_ROOM_UPDATED, proto::roomUpdatedPayload(roomSummary(room)));
+    broadcastToLobby(roomUpdatedMessage(room));
 }
 
-} // namespace
+} 
 
+
+
+//Sends a looby snapshot to the client with room names
 void sendLobbySnapshot(Connection& conn) {
-    std::vector<proto::RoomSummary> snapshot;
-    snapshot.reserve(rooms.size());
-    for (const auto& entry : rooms) {
-        snapshot.push_back(roomSummary(entry.second));
+    std::vector<proto::RoomSummary> summaries;
+    for (const auto& room : rooms) {
+        summaries.push_back(roomSummary(room.second)); //Room struct
     }
-    std::sort(snapshot.begin(), snapshot.end(),
-              [](const proto::RoomSummary& a, const proto::RoomSummary& b) {
-                  return a.id < b.id;
-              });
-    sendFrame(conn, proto::S2C_LOBBY_SNAPSHOT, proto::lobbySnapshotPayload(snapshot));
+    if (summaries.empty()) {
+        sendMessage(conn, proto::makeMessage(proto::S2C_LOBBY_SNAPSHOT)); //no rooms
+    } else {
+        sendMessage(conn, proto::makeMessage(proto::S2C_LOBBY_SNAPSHOT,{proto::encodeRoomList(summaries)})); // at least one room
+    }
 }
 
-void handleCreateRoom(Connection& conn, const std::vector<uint8_t>& payload) {
-    if (payload.empty()) {
-        conn.closed = true;
-        return;
-    }
-    const size_t nameLen = payload[0];
-    if (nameLen == 0 || payload.size() != 1 + nameLen) {
+//creates a new room
+void createRoom(Connection& conn, const proto::Message& msg) {
+    if (msg.args.size() != 1 || !proto::isValidName(msg.args[0])) {
         conn.closed = true;
         return;
     }
@@ -72,19 +82,21 @@ void handleCreateRoom(Connection& conn, const std::vector<uint8_t>& payload) {
 
     Room room;
     room.id = nextRoomId++;
-    room.name.assign(payload.begin() + 1, payload.end());
+    room.name = msg.args[0];
     room.leaderId = conn.playerId;
     room.members.push_back(conn.playerId);
     rooms[room.id] = room;
     playerIt->second.roomId = room.id;
 
-    sendFrame(conn, proto::S2C_ROOM_JOINED,
-              proto::roomJoinedPayload(room.id, room.leaderId, roomPlayers(room)));
+    sendMessage(conn, proto::makeMessage(proto::S2C_ROOM_JOINED,
+                        {std::to_string(room.id), std::to_string(room.leaderId),
+                        proto::encodePlayerList(roomPlayer(room))}));
     broadcastRoomUpdated(room);
 }
 
-void handleJoinRoom(Connection& conn, const std::vector<uint8_t>& payload) {
-    if (payload.size() != 4) {
+void joinRoom(Connection& conn, const proto::Message& msg) {
+    int roomId = 0;
+    if (msg.args.size() != 1 || !proto::parseInt(msg.args[0], roomId)) {
         conn.closed = true;
         return;
     }
@@ -93,7 +105,6 @@ void handleJoinRoom(Connection& conn, const std::vector<uint8_t>& payload) {
         return;
     }
 
-    const int roomId = proto::readU32(payload.data());
     const auto roomIt = rooms.find(roomId);
     if (roomIt == rooms.end()) {
         sendError(conn, proto::ERR_ROOM_NOT_FOUND);
@@ -112,17 +123,21 @@ void handleJoinRoom(Connection& conn, const std::vector<uint8_t>& payload) {
     room.members.push_back(conn.playerId);
     playerIt->second.roomId = room.id;
 
-    sendFrame(conn, proto::S2C_ROOM_JOINED,
-              proto::roomJoinedPayload(room.id, room.leaderId, roomPlayers(room)));
-    const std::vector<uint8_t> joined =
-        proto::playerJoinedPayload(proto::RoomPlayer{conn.playerId, playerIt->second.nick});
+    sendMessage(conn, proto::makeMessage(
+                    proto::S2C_ROOM_JOINED,
+                    {std::to_string(room.id), std::to_string(room.leaderId),
+                    proto::encodePlayerList(roomPlayer(room))}));
+    
+    const proto::Message playerJoined = proto::makeMessage(proto::S2C_PLAYER_JOINED, 
+                    {std::to_string(conn.playerId), playerIt->second.nick});
+    
     for (const int playerId : room.members) {
         if (playerId == conn.playerId) {
             continue;
         }
         Connection* other = findConnectionByPlayerId(playerId);
         if (other != nullptr) {
-            sendFrame(*other, proto::S2C_PLAYER_JOINED, joined);
+            sendMessage(*other, playerJoined);
         }
     }
     broadcastRoomUpdated(room);
@@ -130,7 +145,7 @@ void handleJoinRoom(Connection& conn, const std::vector<uint8_t>& payload) {
 
 // Removes the player from their room and broadcasts the consequences.
 // Returns true if the player was in a room.
-bool removePlayerFromRoom(int playerId, int reason) {
+bool removePlayerFromRoom(int playerId, const std::string& reason) {
     auto playerIt = players.find(playerId);
     if (playerIt == players.end() || playerIt->second.roomId == 0) {
         return false;
@@ -148,18 +163,20 @@ bool removePlayerFromRoom(int playerId, int reason) {
 
     if (room.members.empty()) {
         rooms.erase(roomIt);
-        broadcastToLobby(proto::S2C_ROOM_REMOVED, proto::roomRemovedPayload(roomId));
+        broadcastToLobby(proto::makeMessage(proto::S2C_ROOM_REMOVED, {std::to_string(roomId)}));
         return true;
     }
 
     if (room.leaderId == playerId) {
         room.leaderId = room.members.front();
     }
-    const std::vector<uint8_t> left = proto::playerLeftPayload(playerId, room.leaderId, reason);
+    const proto::Message left = proto::makeMessage(
+        proto::S2C_PLAYER_LEFT,
+        {std::to_string(playerId), std::to_string(room.leaderId), reason});
     for (const int memberId : room.members) {
         Connection* other = findConnectionByPlayerId(memberId);
         if (other != nullptr) {
-            sendFrame(*other, proto::S2C_PLAYER_LEFT, left);
+            sendMessage(*other, left);
         }
     }
     broadcastRoomUpdated(room);

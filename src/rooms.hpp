@@ -4,17 +4,17 @@
 #include <string>
 #include <vector>
 
-//room data
+//Server side room data 
 struct Room {
     int id = 0;
     std::string name;
-    int status = proto::ROOM_STATUS_WAITING;
+    std::string status = proto::ROOM_STATUS_WAITING;
     int leaderId = 0;
-    std::vector<int> members; // join order; front() is the longest waiting
+    std::vector<int> members; // join order. ids of the players
 };
 
 void sendLobbySnapshot(Connection& conn);
-bool removePlayerFromRoom(int playerId, int reason);
-void handleCreateRoom(Connection& conn, const std::vector<uint8_t>& payload);
-void handleJoinRoom(Connection& conn, const std::vector<uint8_t>& payload);
+bool removePlayerFromRoom(int playerId, const std::string& reason);
+void createRoom(Connection& conn, const proto::Message& msg);
+void joinRoom(Connection& conn, const proto::Message& msg);
 void handleLeaveRoom(Connection& conn);

@@ -1,132 +1,98 @@
 #include "protocol.hpp"
+#include <charconv>
+#include <system_error>
 
 namespace proto {
 
 namespace {
 
-void appendString(std::vector<uint8_t>& out, const std::string& value) {
-    out.push_back(static_cast<uint8_t>(value.size()));
-    out.insert(out.end(), value.begin(), value.end());
-}
-
-void appendRoomDetails(std::vector<uint8_t>& out, const RoomSummary& room) {
-    appendU32(out, room.id);
-    out.push_back(static_cast<uint8_t>(room.status));
-    out.push_back(static_cast<uint8_t>(room.players));
-    appendString(out, room.name);
-}
-
-void appendRoomPlayer(std::vector<uint8_t>& out, const RoomPlayer& player) {
-    appendU32(out, player.id);
-    appendString(out, player.nick);
+std::vector<std::string> split(const std::string& text, char delimiter) {
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (true) {
+        const size_t pos = text.find(delimiter, start);
+        if (pos == std::string::npos) {
+            parts.push_back(text.substr(start));
+            return parts;
+        }
+        parts.push_back(text.substr(start, pos - start));
+        start = pos + 1;
+    }
 }
 
 } // namespace
 
-std::vector<uint8_t> encodeFrame(int type, const std::vector<uint8_t>& payload) {
-    std::vector<uint8_t> frame;
-    frame.reserve(HEADER_SIZE + payload.size());
-    frame.push_back(static_cast<uint8_t>(type));
-    appendU16(frame, static_cast<int>(payload.size()));
-    frame.insert(frame.end(), payload.begin(), payload.end());
-    return frame;
-}
-
-ParseResult parseFrame(const std::vector<uint8_t>& buf, Frame& out, size_t& consumed) {
-    if (buf.size() < static_cast<size_t>(HEADER_SIZE)) {
-        return ParseResult::Incomplete;
+std::string encodeMessage(const Message& msg) {
+    std::string line = msg.code;
+    for (const std::string& arg : msg.args) {
+        line.push_back('|');
+        line += arg;
     }
-    const int type = buf[0];
-    const int len = readU16(buf.data() + 1);
-    if (len > MAX_PAYLOAD) {
-        return ParseResult::Malformed;
+    return line;
+}
+
+bool decodeMessage(const std::string& line, Message& out) {
+    std::vector<std::string> parts = split(line, '|');
+    if (parts.empty() || parts[0].empty()) {
+        return false;
     }
-    if (buf.size() < static_cast<size_t>(HEADER_SIZE + len)) {
-        return ParseResult::Incomplete;
+    out.code = parts[0];
+    out.args.assign(parts.begin() + 1, parts.end());
+    return true;
+}
+
+bool parseInt(const std::string& text, int& out) {
+    int parsed = 0;
+    const char* begin = text.data();
+    const char* end = begin + text.size();
+    const auto result = std::from_chars(begin, end, parsed);
+    if (result.ec != std::errc{} || result.ptr != end || parsed < 0) {
+        return false;
     }
-    out.type = type;
-    out.payload.assign(buf.begin() + HEADER_SIZE, buf.begin() + HEADER_SIZE + len);
-    consumed = HEADER_SIZE + len;
-    return ParseResult::Ok;
+    out = parsed;
+    return true;
 }
 
-void appendU16(std::vector<uint8_t>& out, int value) {
-    out.push_back(static_cast<uint8_t>((value >> 8) & 0xFF));
-    out.push_back(static_cast<uint8_t>(value & 0xFF));
-}
-
-void appendU32(std::vector<uint8_t>& out, int value) {
-    out.push_back(static_cast<uint8_t>((value >> 24) & 0xFF));
-    out.push_back(static_cast<uint8_t>((value >> 16) & 0xFF));
-    out.push_back(static_cast<uint8_t>((value >> 8) & 0xFF));
-    out.push_back(static_cast<uint8_t>(value & 0xFF));
-}
-
-int readU16(const uint8_t* data) {
-    return (static_cast<int>(data[0]) << 8) | static_cast<int>(data[1]);
-}
-
-int readU32(const uint8_t* data) {
-    return static_cast<int>((static_cast<unsigned int>(data[0]) << 24) |
-                            (static_cast<unsigned int>(data[1]) << 16) |
-                            (static_cast<unsigned int>(data[2]) << 8) |
-                            static_cast<unsigned int>(data[3]));
-}
-
-std::vector<uint8_t> loginOkPayload(int playerId, int maxPlayers, int maxErrors) {
-    std::vector<uint8_t> payload;
-    payload.reserve(6);
-    appendU32(payload, playerId);
-    payload.push_back(static_cast<uint8_t>(maxPlayers));
-    payload.push_back(static_cast<uint8_t>(maxErrors));
-    return payload;
-}
-
-std::vector<uint8_t> lobbySnapshotPayload(const std::vector<RoomSummary>& rooms) {
-    std::vector<uint8_t> payload;
-    appendU16(payload, static_cast<int>(rooms.size()));
-    for (const RoomSummary& room : rooms) {
-        appendRoomDetails(payload, room);
+bool isValidName(const std::string& value) {
+    if (value.empty() || value.size() > 255) {
+        return false;
     }
-    return payload;
-}
-
-std::vector<uint8_t> roomUpdatedPayload(const RoomSummary& room) {
-    std::vector<uint8_t> payload;
-    appendRoomDetails(payload, room);
-    return payload;
-}
-
-std::vector<uint8_t> roomRemovedPayload(int roomId) {
-    std::vector<uint8_t> payload;
-    appendU32(payload, roomId);
-    return payload;
-}
-
-std::vector<uint8_t> roomJoinedPayload(int roomId, int leaderId,
-                                       const std::vector<RoomPlayer>& players) {
-    std::vector<uint8_t> payload;
-    appendU32(payload, roomId);
-    appendU32(payload, leaderId);
-    payload.push_back(static_cast<uint8_t>(players.size()));
-    for (const RoomPlayer& player : players) {
-        appendRoomPlayer(payload, player);
+    for (const char c : value) {
+        if (c == '|' || c == ';' || c == ':' || c == '\n' || c == '\r') {
+            return false;
+        }
     }
-    return payload;
+    return true;
 }
 
-std::vector<uint8_t> playerJoinedPayload(const RoomPlayer& player) {
-    std::vector<uint8_t> payload;
-    appendRoomPlayer(payload, player);
-    return payload;
+std::string encodePlayerList(const std::vector<RoomPlayer>& players) {
+    std::string list;
+    for (size_t i = 0; i < players.size(); ++i) {
+        if (i > 0) {
+            list.push_back(';');
+        }
+        list += std::to_string(players[i].id);
+        list.push_back(':');
+        list += players[i].nick;
+    }
+    return list;
 }
 
-std::vector<uint8_t> playerLeftPayload(int playerId, int newLeaderId, int reason) {
-    std::vector<uint8_t> payload;
-    appendU32(payload, playerId);
-    appendU32(payload, newLeaderId);
-    payload.push_back(static_cast<uint8_t>(reason));
-    return payload;
+std::string encodeRoomList(const std::vector<RoomSummary>& rooms) {
+    std::string list;
+    for (size_t i = 0; i < rooms.size(); ++i) {
+        if (i > 0) {
+            list.push_back(';');
+        }
+        list += std::to_string(rooms[i].id);
+        list.push_back(':');
+        list += rooms[i].status;
+        list.push_back(':');
+        list += std::to_string(rooms[i].players);
+        list.push_back(':');
+        list += rooms[i].name;
+    }
+    return list;
 }
 
 } // namespace proto
